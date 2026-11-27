@@ -113,4 +113,34 @@ main-app region (file 0x1A00 onward) into a disassembler.
 2. Map the uITRON HMI: display-layer compositor (`GD_LYR`, `dsp_layer_*`), the menu asset
    format, and the task structure.
 3. Map the ISC inter-core protocol (`isc_send`/`isc_receive` message formats).
-4. Map the full NOR/eMMC partition table (`mtdblock0..2`, `mtd6`, `mmcblk0p4`).
+4. Map the full NOR/eMMC partition table (`mtdblock0..2`, `mtd6`, `mmcblk0p4`). **— RESOLVED, see below.**
+
+## NOR / eMMC partition table (open thread #4 — RESOLVED 2026-11-27)
+
+**NOR flash** = `mn_nor@1` (device tree), Macronix **MX66L51235F** (512 Mbit / **64 MB** SPI NOR),
+mapped at CPU `0x40000000`, span `0x4000000`. Seven fixed partitions (exact offsets/sizes from the
+DTB carved from the J image):
+
+| mtd | /dev/mtdblock | label  | offset     | size                 | use |
+|-----|---------------|--------|------------|----------------------|-----|
+| mtd0 | mtdblock0 | kernel | 0x00000000 | 0x00B90000 (11.56 MB)| LZO `zImage` + gerda DTB. `rom_update` write target (`/dev/mtdblock0`); funcmng VUP also opens mtdblock0. |
+| mtd1 | mtdblock1 | rootfs | 0x00B90000 | 0x01400000 (20 MB)   | SquashFS root (ro) — `root=/dev/mtdblock1 rootfstype=squashfs`. |
+| mtd2 | mtdblock2 | data   | 0x02010000 | 0x01AE0000 (26.875 MB)| ext4 `/data` (`data_mounter.sh`: e2fsck/mkfs.ext4 -b 4096). |
+| mtd3 | mtdblock3 | log    | 0x03AF0000 | 0x00100000 (1 MB)    | |
+| mtd4 | mtdblock4 | RWtest | 0x03BF0000 | 0x00008000 (32 KB)   | |
+| mtd5 | mtdblock5 | header | 0x03BF8000 | 0x00008000 (32 KB)   | **BT paired-device DB** (`bt_paired_db`, `bluetooth` -> `/dev/mtd5`: flash_erase + sqlite `paired_devices_table`). |
+| mtd6 | mtdblock6 | image  | 0x03C00000 | 0x00400000 (4 MB)    | funcmng updater staging / `system_flash_msg` (`/dev/mtd6`, MEMERASE + write). |
+
+Partitions tile the full 64 MB (`0x3C00000 + 0x400000 = 0x4000000`). Kernel cmdline (chosen/bootargs):
+`console=ttyS0,115200n8 rw init=init root=/dev/mtdblock1 rootfstype=squashfs noinitrd debug user_debug=31 rootwait`.
+Note mtd5 "header" is NOT the GERDAVER app-version header (that lives inside the `.avh` main-app region
+@0x1F01910) — on-device mtd5 is repurposed as the Bluetooth paired-device store.
+
+**eMMC** = `mmcblk0` (NOT in the device tree — partitioned on the eMMC itself). Firmware references:
+- `mmcblk0p4` = error/system **log** store (funcmng `error_log_*`; string "log /dev/mmcblk0p4") AND the
+  backing store for the **CarPlay/iAP USB mass-storage gadget** (`g_carplay.ko` / `g_zero.ko` bind
+  `/dev/mmcblk0p4`). So p4 doubles as the log volume and the exposed projection volume.
+- `mmcblk0p1..p3` and total eMMC size are NOT statically determinable (the eMMC MBR/partition map is
+  on the device, not in the firmware image) — needs a live/flash dump to confirm.
+
+Tooling present on-device for a dump/flash: `mtd_debug`, `flashcp`, `flash_erase`, `/proc/mtd`.

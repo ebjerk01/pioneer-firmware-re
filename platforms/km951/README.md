@@ -55,7 +55,30 @@ These encrypted images are archived (see the manifest) so that **if** a KM8xx/KM
 surfaces — from rooting a unit, a leak, or future RE — the whole generation can be decrypted and
 studied retroactively. The container header is already reversed; only the body cipher/key remain.
 
+## 20MD vs 23MD header-revision diff (RESOLVED 2026-11-27)
+
+Compared **EVO64DAB v309 (20MD, KM975)** vs **EVO950DAB v158 (23MD)**. The 256-byte header layout is
+**IDENTICAL between revisions** — same fields at the same offsets; 23MD is a minor revision, not a
+format change:
+
+| off  | field            | 20MD (EVO64 v309)      | 23MD (EVO950 v158)     | change |
+|------|------------------|------------------------|------------------------|--------|
+| 0x00 | magic            | `20MD`                 | `23MD`                 | only the `20`->`23` byte |
+| 0x04 | header size      | `00 01 00 00` (=0x100) | `00 01 00 00`          | — |
+| 0x0C | payload size LE  | `0x10EA6030`           | `0x0F6726E0`           | same field (tracks file size) |
+| 0x14 | model (null-pad) | `SPH-EVO64DAB`         | `SPH-EVO950DAB`        | same field (variable length) |
+| 0x34 | `&<code>/<tag>`  | `&KM975/XNEW`          | `&KB045/XNEU`          | **platform-code prefix KM->KB** (new namespace); tag XNEW->XNEU |
+| 0x44 | tag (repeat)     | `XNEW`                 | `XNEU`                 | — |
+| 0x48 | version block    | `00 03 09 03 01 01`    | `00 02 58 01 01 01`    | ver bytes differ; trailing `03 01 01`->`01 01 01` |
+| 0x100+| body            | encrypted (~8.0 ent.)  | encrypted (~8.0 ent.)  | unchanged — not offline-crackable |
+
+**Finding:** 23MD is the SAME container, revised — structural format unchanged (field layout, offsets,
+0xFF flash-erase padding, per-image-encrypted body). Notable deltas: (1) magic `20MD`->`23MD`;
+(2) a **new platform-code prefix `KB` replacing `KM`** (EVO950 = `KB045`), suggesting a distinct
+SoC/BSP lineage for the 23MD generation; (3) version-block byte `0x4B` `0x03`(20MD)->`0x01`(23MD),
+likely a header-format-revision tag mirroring the magic. No new offline attack surface — the body is
+still per-image encrypted with a device-held key. **Platform-code map += SPH-EVO950DAB = 23MD = KB045 / XNEU.**
+
 ## Open
-- Extract a device key (needs root on an actual KM8xx/KM9xx unit — its own entry problem).
-- Diff the "20MD" vs "23MD" header revisions for format changes.
+- Extract a device key (needs root on an actual KM8xx/KM9xx/KB0xx unit — its own entry problem).
 - Identify the SoC/OS once a body can be decrypted.
