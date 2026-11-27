@@ -106,10 +106,77 @@ that **vaddr = file_offset + 0x200FE600** (so the vector table sits at a clean
 0x5A9B60 → `SPH-DA130DAB`, 0x5A9BA4 → `Pioneer / AV Receiver`). Use this base to load the
 main-app region (file 0x1A00 onward) into a disassembler.
 
+## Updater internals (A1 — RESOLVED 2026-11-27, from decompiled `funcmng` + `rom_update`)
+
+Both Linux-side updater binaries disassembled (REA/Ghidra, ARM32; `usr/bin/funcmng`
+sha256 `7e98cd6b…`, `usr/bin/rom_update` sha256 `45dce6b9…`; J and K copies identical in
+size/behaviour). Verdicts:
+
+### (a) Version compare — NOT done on the Linux side
+
+- The token **`GERDAVER` is absent from the entire Linux rootfs** (grep of the J rootfs,
+  all binaries). Neither `funcmng` nor `rom_update` reads, parses or compares the ASCII
+  `GERDAVER:NN.NN` version. **The Linux flash path is version-agnostic** — it flashes
+  whatever image/offset uITRON hands it.
+- Therefore the **upgrade/downgrade decision is enforced entirely by the uITRON main app**
+  *before* it arms VUP mode (it decides, then has `rom_update` flip the VUP flag and reboots;
+  `funcmng` is only the post-reboot flash executor). This matches the image layout: the
+  version lives in the uITRON region, as `GERDAVER:08.23` @`0x1F01910` and a build-info copy
+  `…ABCDEF08.23` @`0x59AC80`.
+- **`NN.NN` semantics** (read from each `.avh`): the **major** is the model/region family and
+  must match (`08`=CVJ2392, `18`=CVJ4842); the **minor** is the sequential release
+  (F `08.19` → H `08.21` → J `08.23` → K `08.24`). A lower minor is the "downgrade" the unit
+  blocks. (CVJ4842-B = `18.24`.)
+- **Exact uITRON branch still not pinned** and is a separate heavy-compute task: the version
+  bytes are mapped (base `0x200FE600`, so `GERDAVER` → vaddr `0x21FFFF20`) but are reached via
+  computed addresses — there is **no literal-pool pointer** to either version copy anywhere in
+  the 56 MB image (verified by an aligned 32-bit pointer scan), so locating the comparator
+  needs a full disassembly of the ~31 MB stripped uITRON blob, not pointer-chasing.
+
+### (b) Flash-time validation — CONFIRMED: NO hash / CRC / signature, and no readback verify
+
+- **`funcmng` image writer `FUN_00030680`** (the `system_flash_msg` worker thread, entry
+  `0x30681`): `open("/dev/mtd6")` → `ioctl MEMGETINFO` → per-erase-block loop
+  `{ ioctl MEMERASE → read(usb_file) → lseek → write(mtd) }`. The **only** pre-write checks
+  are: `S_ISREG` on the source file, `offset+size ≤ mtd_size` ("flash address over err"),
+  erase-block **alignment** of the offset, and `read()==write()` byte counts. **No digest of
+  the image is ever computed, and there is no post-write readback/compare** in this function.
+- **Dispatcher `FUN_00030bd4`** (handles `system_flash_msg`): just ACKs uITRON and
+  `pthread_create`s the writer thread with a 0x6C-byte request struct (filename +
+  flash offset at `+0x68`). No validation; a busy-flag (`sem_trywait`) is the only gate.
+- **No crc/sha/md5/hash/signature flash strings exist.** The only `verify` strings
+  ("Test failed on verify check", "Data verify failed") belong to the **iAP/CarPlay accessory
+  authentication** code (adjacent to the Device/Firmware/Authentication-Protocol version
+  strings), not the updater. So the "post-write read-back" assumed earlier is **refuted for the
+  mtd6 writer — there is no readback at all**; the only readback code, `FUN_00011fa8`, merely
+  reads the mtdblock0 **header** 512-byte block and checks magic `0x01234567` for *mode
+  detection*, not to verify a flashed image.
+- **`rom_update` does not write any firmware image.** `FUN_000085a0`: `open("/dev/mtdblock0")`
+  → `lseek(0x700200)` → `read(512)` EMMC info block → set `infoblock[0x40] |= 6` (arm VUP mode)
+  → `lseek(0x700200)` → `write(512)` → "System will enter VUP Mode when rebooted." Its
+  corruption guard `FUN_00008588` is a **stub that always `return 1`**, so even the info-block
+  sanity check is dead code — it arms VUP **unconditionally**, zero validation.
+
+### Brick-relevant caveats
+
+- No pre-write integrity check + no readback means a **corrupt/truncated USB image is written
+  to `/dev/mtd6` verbatim**; the only abort path is a short `read()` mid-loop, which leaves the
+  partition **partially erased/written** (brick risk). Size/alignment are the sole guards.
+- `rom_update` arms VUP mode regardless of info-block state (stubbed validator).
+- **Scope boundary:** this proves no integrity check for the `funcmng` staging write to `mtd6`
+  (4 MB "image" partition) and the `rom_update` flag path. The actual main-app/kernel reflash
+  to `mtdblock0/1` happens in the separate **VUP-mode updater** that runs from the bootloader
+  context after reboot (not either of these two Linux binaries) — its behaviour is not covered
+  here. Within the analyzable Linux VUP manager, there is categorically no image hashing,
+  CRC or signature check.
+
 ## Open threads
 
 1. Disassemble the on-device updater (now possible with base 0x200FE600) to confirm exactly
    how it compares versions and that it does no extra flash-time validation.
+   **— Linux side RESOLVED, see "Updater internals (A1)" above (version compare is NOT Linux;
+   flash path does no validation). Remaining: the exact uITRON version-comparator branch and
+   the bootloader-stage VUP flasher.**
 2. Map the uITRON HMI: display-layer compositor (`GD_LYR`, `dsp_layer_*`), the menu asset
    format, and the task structure. **— RESOLVED, see "uITRON HMI map (A2)" below.**
 3. Map the ISC inter-core protocol (`isc_send`/`isc_receive` message formats).
