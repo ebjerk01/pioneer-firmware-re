@@ -111,8 +111,9 @@ main-app region (file 0x1A00 onward) into a disassembler.
 1. Disassemble the on-device updater (now possible with base 0x200FE600) to confirm exactly
    how it compares versions and that it does no extra flash-time validation.
 2. Map the uITRON HMI: display-layer compositor (`GD_LYR`, `dsp_layer_*`), the menu asset
-   format, and the task structure.
+   format, and the task structure. **— RESOLVED, see "uITRON HMI map (A2)" below.**
 3. Map the ISC inter-core protocol (`isc_send`/`isc_receive` message formats).
+   **— RESOLVED, see "ISC inter-core protocol (A3)" below.**
 4. Map the full NOR/eMMC partition table (`mtdblock0..2`, `mtd6`, `mmcblk0p4`). **— RESOLVED, see below.**
 
 ## NOR / eMMC partition table (open thread #4 — RESOLVED 2026-11-27)
@@ -144,3 +145,153 @@ Note mtd5 "header" is NOT the GERDAVER app-version header (that lives inside the
   on the device, not in the firmware image) — needs a live/flash dump to confirm.
 
 Tooling present on-device for a dump/flash: `mtd_debug`, `flashcp`, `flash_erase`, `/proc/mtd`.
+
+## ISC inter-core protocol (A3)
+
+Dual-core AMP on one Gerda SoC: a **uITRON** core (the "BS" main app — HMI/audio/BT/radio)
+and a **Linux** core (smartphone link). They talk over the on-chip **ISC** channel.
+Evidence: Linux driver/lib + decompiled `funcmng`/`bluetooth` (REA/Ghidra 12.1.4).
+
+### Transport / mechanism
+- Kernel driver **`iscdrv.ko`** (`/lib/modules/3.14.19/extra/iscdrv.ko`) registers char device
+  **`/dev/isc`** and **exports kernel symbols `isc_send` / `isc_receive`** (`__ksymtab_isc_send/receive`).
+- Control path = on-chip **hardware FIFO (mailbox) + notify IRQ** between the two A9 cores.
+  Driver internals: `isc_fifo_write`, `isc_fifo_read`, `isc_get_one_fifo_message`, `isc_memcpy`,
+  `isc_spin_lock_raw`/`trylock`/`unlock`; `request_irq`, `isc-notify`, `isc_notify_handler`,
+  `isc_notify_wait`, `isc_notify_wq`, `isc_notify_flag` (receiver woken by the cross-core IRQ).
+- Bulk-data path = a **shared SRAM window mmap'd into userspace** (`iscdrv_mmap`, `iscdrv_ioctl`,
+  `isc_alloc_mem`/`attach_mem`/`detach_mem`/`free_mem`). Userspace lib **`libisc.so`** exports
+  `ISC_read`, `ISC_write`, `ISC_alloc_mem`, `ISC_attach_mem`, `ISC_detach_mem`, `ISC_free_mem`.
+  The shared region is capped: bluetooth logs *"The total share mem is up to 44k"*
+  (`bluetooth_get_recv/snd_data_shared_mem_addr`, `bluetooth_alloc_shared_mem`, `ISC_detach_mem`).
+  The VUP path mmaps `/dev/mem` for its window.
+- So: the 8-byte header + small inline data travel over the FIFO (`ISC_write`/`ISC_read`); large
+  blobs (file contents, VUP image, phonebook) sit in the 44 KB shared SRAM and are referenced
+  from the message.
+
+### Message header — 8 bytes, little-endian (verified by decompile)
+Confirmed from `funcmng` dumper `FUN_00011edc`@0x11edc and the start-msg builder
+`FUN_0000d77c`@0xd77c:
+
+| off  | size | field          | notes |
+|------|------|----------------|-------|
+| 0x00 | u16  | **sync_code**  | magic **`0xA55A`** (bytes `5A A5`) |
+| 0x02 | u8   | group_id       | destination service/group |
+| 0x03 | u8   | command_kind   | |
+| 0x04 | u8   | command_id     | BT service reads this as `cmd` |
+| 0x05 | u8   | reserved       | BT service reads this as `sub_cmd` |
+| 0x06 | u16  | length         | payload byte count |
+| 0x08 | …    | payload[length]| |
+
+Linux dump labels (funcmng `FUN_00011edc`): *Sync code / Group id / command kind / command id /
+reserved / length / data[]*. Short dumper (`dump_msg`): *Sync(16)/GrpID(8)/CmdKind(8)/CmdID(16)/Len*
+with direction tags `U->L` (uITRON→Linux), `L->U` (Linux→uITRON), `EMsg` (error).
+Bluetooth dispatch logs `[iTron->Linux]cmd: 0x%x, sub_cmd: 0x%x` with args = byte@4 and byte@5 —
+i.e. for the BT group `cmd` = byte@4, `sub_cmd` = byte@5.
+
+**Handshake:** at startup funcmng sends sync=`0xA55A`, group_id=0, command_kind=0,
+**command_id=`0x80`** ("Linux ready / connect"), length = payload+9, payload = two u32
+version/handshake fields (`linux_info_block[0x3c]`, `linux_vup_info_block[0x3c]`).
+
+### Command / group table
+Each Linux daemon owns a service group and dispatches on byte@4 (`cmd`) / byte@5 (`sub_cmd`).
+
+**funcmng** — media / USB host / filesystem proxy / VUP / time:
+- `0x80` connection/start.
+- USB/media host-info struct payload: `ucMediaType, ucChannel, usStatus, ucMode, usVendorID,
+  usProductID, ucMountPoint, ucUsbIF, MediaID, ucAccessoryName, ucSerialNumber`; host kinds
+  `HOST_MTP_CONNECTED, HOST_AAP(AndroidAuto)_CONNECTED/REMOVED, HOST_AOA1/AOA2_*, HOST_IAP_READY,
+  HOST_CFTEST, HOST_DEFAULT`.
+- Setup responses to uITRON: `SetupPriorityUsb, SetupInfoAoa, SetupInfoUsb2, SetCarPlayConfig`.
+- **Remote filesystem proxy** (uITRON asks Linux to do USB-media I/O): `OPEN_FILE, CLOSE_FILE,
+  READ_FILE, WRITE_FILE, SEEK_FILE, DELETE_FILE, RENAME_FILE, MAKE_FILE, OPEN_DIR, READ_DIR,
+  CLOSE_DIR, MAKE_DIR, DELETE_DIR, RENAME_DIR, GET_FILEINFO, SYNC, SET_FILE_ATTR, GET_POS,
+  GET_SYSINFO, GET_DEVINFO, GET/SET_PIO_EXT` — each with a `_RESPONSE` and a `_COMPLETE` reply.
+- **VUP** (firmware update): progress info, data info, data response, read-complete, Linux VUP
+  response; writes `/dev/mtdblock0`.
+- Date/time set (settimeofday), ACC-off (`CMD_SYS_ACC_OFF`). Also `ea_dispatcher_proc` = Apple
+  iAP2 External-Accessory dispatch.
+
+**bluetooth** (`bluetecDispatchMessage`@0xcfa0) — byte@4 selects the BT subsystem:
+
+| cmd (byte@4) | subsystem        | handler                  | notable sub_cmds (byte@5) |
+|--------------|------------------|--------------------------|---------------------------|
+| 1 | SHUTDOWN REQ        | —                        | power off BT module |
+| 2 | GEN (adapter)       | bluetecParseGenMessage   | 0 PowerOn, 1 PowerOff, 8 set name, 9 set addr, 0xA connectable, 0xB discoverable, 0xC/0xD inquiry, 0x10 cancel search, 0x12 connect/pair, 0x17 SSP passkey res, 0x18/0x19 disconnect/unpair |
+| 3 | HFP (hands-free)    | bluetecParseHfpMessage   | 0–0xC: dial / answer / reject / transfer / switch |
+| 4 | AV (A2DP/AVRCP)     | FUN_00014718             | play / stop / passthrough / browse |
+| 5 | PBAP (phonebook)    | bluetecParsePbapMessage  | 0,3,4,7,0xA,0xB,0xC: sync / list contacts & calls |
+| 6 | SPP (serial)        | bluetecParseSppMessage   | 0 data-in, 1 connect, 2 disconnect |
+| 7 | TESTMODE            | —                        | chip test, packet TX/RX, continuous TX/RX, SCO loopback, SSP debug |
+
+uITRON→Linux request names in the bluetooth binary follow `Bt<Subsystem><Action>Req` (+`Cfm`/`Ind`):
+e.g. `BtGenPowerOnReq, BtCmPairRemoteDevReq, BtHfpDialOutReq, BtAvMediaStartReq, BtVcardSyncPbReq`.
+
+### uITRON side
+The uITRON app bridges its internal ITRON mailboxes to ISC. Anchors in the BS app:
+`[BS_CarPlay_Snd_Mbx]ID:%d, param1:%d`, `SoC(Linux) number` / `SoC(uITRON) number`,
+`SOC(iTRON): / SOC(LINUX):`. HMI/control tasks post to a send mailbox that the ISC bridge drains
+into `ISC_write`; inbound FIFO messages are routed to the matching group handler.
+
+Files: Linux `usr/lib/libisc.so`, `lib/modules/3.14.19/extra/iscdrv.ko`, `usr/bin/funcmng`,
+`usr/bin/bluetooth` (in the J image's SquashFS rootfs).
+
+## uITRON HMI map (A2)
+
+Recovered from strings/xrefs/decompile of the carved BS main-app region (file 0x1A00 onward;
+vaddr = file_offset + 0x200FE600, i.e. carve_offset + 0x20100000).
+
+### 1. Display-layer compositor (GD_LYR / dsp_layer)
+- "GD" = Gerda Display. A **hardware multi-layer overlay**: OSD/graphics layers blended with a
+  video-input layer, flipped by the display controller.
+- Functions/anchors: `dsp_layer_win` (~0x206AC154), `dsp_layer_scaling` (~0x206AC1AC), `layer_init`,
+  `video_in_layer_init` (~0x206B2F20, backup-camera/AV video layer); `Blending` present.
+- Layer power signals `GD_LYR_DISP_ON_signal` / `GD_LYR_DISP_OFF_signal` (numbered 80/143/174/185)
+  toggle each HW layer on/off (e.g. `ui_ws_dispoff.c` blanks the panel).
+- Layer op/state tokens: `LAYER_SOURCE, LAYER_CONNECT, LAYER_UPDATE, LAYER_STATUS, LAYER_PLAY,
+  LAYER_ACTION` (surfaces are drawn, then the layer is told to update/flip; e.g.
+  `MENU_SXI_LIST:OnUser(LIST_LAYER_UPDATE_NOTIFY)`).
+- Animation: **`NS_EasingAnimation.c`** easing engine. Transition stepping at **200ms**
+  ("source kind changed.200ms next step", "widemode changed.200ms next step",
+  "VM msg process.200ms next step") plus a finer "20ms next step" — these are the UI transition
+  timers (the 3×200ms step timers already located/patched in a prior session; see "Performance").
+
+### 2. Menu / screen model
+- **Screens = `ui_ws_*.c`** ("window/screen" controllers, **72** files): e.g. `ui_ws_homemenu`,
+  `ui_ws_menu`, `ui_ws_bt_menu`, `ui_ws_dispoff`, `ui_ws_disc_*` (dvd/music/video),
+  `ui_ws_menu_firmwareup`, `ui_ws_menu_autoeq`, `ui_ws_menu_parental`, `ui_ws_menu_spklevel_timealig`.
+  Screens are created/destroyed by **window ID** (`ID_WS_DISC_VIDEO`, `ID_WS_DISC_DVD_DIRECT`, …).
+- **Controls/widgets = `ui_ctrl_*.c`** (**85** files): `ui_ctrl_menu_list, _tab, _title, _scrollbar`
+  (bt/firmware/sxi variants), `_popup_normal/_popup_scroll, _dimmer, _fadbal, _parental, _swc,
+  _mixtrax_set, _otherlang, _calib(_confirm), _cutoff_setting, _quality_adjust, _sla, _station_pop`,
+  `ui_ctrl_animbgv*` (animated background video).
+- **Common draw = `ui_com_*.c`** (**9** files): `ui_com_draw`, `ui_com_menubar`. Model feed =
+  `stsmng_*` (`stsmng_mng_disp_data`, `stsmng_com_evt_dispdata_sxi`) pushes status data to views.
+- **Event-driven widget tree:** controllers receive `OnUser(<…_NOTIFY>)` messages
+  (`LIST_LAYER_UPDATE_NOTIFY`, `LIST_LAYER_ACTION_FAILED_NOTIFY`, …) — message/notify-driven, not
+  immediate-mode.
+- **Asset format:** menu bitmaps are **Photoshop-authored raster images embedded in the uITRON
+  image** — PNG + JPEG carrying Adobe XMP/Exif (`CreatorTool "Adobe Photoshop CS5/CS6/CC"`); dozens
+  present (50+ Exif blocks, PNG `IHDR` chunks, JFIF). Screens/controllers reference these bitmaps
+  plus localized UI/legal text (the image carries full multilingual strings, e.g. FR/ID); images
+  are blitted onto layer surfaces by `ui_com_draw`.
+
+### 3. Task structure (ITRON via the "VM" layer)
+- The app runs on a thin VM / system-call manager over the ITRON kernel (`k_task.c`), prefix
+  **`vmScm*`** ("VM system-call manager"):
+  - Tasks: `vmScmTaskStart/Wait/End/ChgPri/DisDsp/EnaDsp/IdGet/RefTst`
+    (ITRON sta_tsk/slp_tsk/ext_tsk/chg_pri/dis_dsp/ena_dsp/get_tid/ref_tsk).
+  - Mailboxes (primary IPC): `vmScmMailSend/MailRcv/MailPrcv/MailRef`.
+  - Event flags: `vmScmFlagSet/FlagClr/FlagTwai/FlagRef`. Semaphores: `vmScmSemWai/SemSig/SemRef`.
+    Memory pools: `vmScmMemblkGet/MemblkRel/MemblkEmptyCheck`.
+  - NVRAM/backup manager: `vmScmBackupInit/BackupWrite/BackupWriteTrigger/
+    BackupVariableRestoreCheck/BackupSectionRestoreCheck` (persists settings).
+- Identified main tasks:
+  - **`BS_TSK_ARM_Command`** — central command/control task (routes `BS_ARM_IAP_*` etc.).
+  - **`MC_AUDIO_MainTask`** — media/audio controller state machine (most prominent; BT HF/SCO path,
+    source/path changes).
+  - HMI task(s) drive the `ui_ws_`/`ui_ctrl_` screen tree via mailbox messages (the `OnUser` notifies).
+  - **`BSPandoralinkTask`** — Pandora app-link sequence.
+  - CarPlay bridge posts to mailbox **`BS_CarPlay_Snd_Mbx`** → ISC → Linux.
+- "BS" = the main-app identity (BS_ARM in the image header): the whole HMI + audio/BT/radio control
+  stack is this single uITRON app; the Linux core is reached only via ISC.
