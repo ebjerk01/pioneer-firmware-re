@@ -170,13 +170,73 @@ size/behaviour). Verdicts:
   here. Within the analyzable Linux VUP manager, there is categorically no image hashing,
   CRC or signature check.
 
+### (c) EXACT uITRON version-compare branch (A1 follow-up — RESOLVED 2026-11-28)
+
+Found by disassembling the uITRON BS ARM app (`uitron_K_code13.bin`, 13.6 MB code slice of
+`bs_arm_app.bin`, loaded in Ghidra at base `0x200FE600`; Ghidra headless). The
+version data copies have **no literal-pool pointer** (as A1 noted) because the comparator
+uses **fixed absolute VAs** for the *current* firmware and a **shared-RAM staging buffer**
+(`0xad60_0000`) for the *incoming* image — neither is a pointer-to-string in a literal pool.
+
+**The comparator is `FUN_202e93bc` (vaddr `0x202e93bc`), its `param_1 == 2` branch.** It is
+driven by the VUP state machine `FUN_202e98a4` (state `DAT_a01b886b == 3`): sub-phase
+`DAT_a01b77ee == 1` calls `FUN_202e93bc(1)` (header-struct sanity: magics `0x800`/`0x1f01200`,
+uITRON load VA `0x20100000`, etc.), **`== 2` calls `FUN_202e93bc(2)` — the model+version
+gate**, `== 3` calls `FUN_202e93bc(3)` (per-block CRC-16 via `FUN_20238bf8`).
+
+Inside `FUN_202e93bc(2)`, guarded by `FUN_202e93a4()` (= `FUN_202e2cc8() < 3`, a
+destination/service-mode byte `DAT_a0191305`; when the mode is `>= 3` the whole gate is
+**skipped** and the flash proceeds — the downgrade/model bypass):
+
+1. **Model family must match** — `FUN_20299fd0(0x21ffff10, 0xad600010, 7)` compares 7 bytes
+   `"CVJ2392"`: current running header `@0x21ffff10` (= base + file `0x1F01910`) vs incoming
+   image header `@0xad600010`. Non-zero (mismatch) ⇒ **`return false` (reject)**. This is what
+   blocks cross-model/major flashes (CVJ2392=`08` vs CVJ4842=`18`); the `-K/-J/-B` suffix byte
+   is *not* in the 7-byte compare.
+2. **Incoming version string must be ASCII digits** `NN.NN` (loop over `0xad600029`, indices
+   0,1,3,4, skipping the `.` at index 2); any non-digit ⇒ **`return false`**.
+3. **THE VERSION COMPARE.** Two sign values, both oriented as `sign(incoming − current)`:
+   - `cVar5 = FUN_20299fd0(0xad600029, 0x21ffff29, 5)` — incoming version string `@0xad600029`
+     vs **current** version string `@0x21ffff29` (= base + file `0x1F01929`, i.e. the `"08.24"`
+     digits right after the `"GERDAVER:"` tag). `FUN_20299fd0(a,b,n)` returns `+1` if `a>b`,
+     `-1` if `a<b`, `0` if equal → `+1` means incoming newer.
+   - `cVar7 = sign(_DAT_a01b7818 − _DAT_a01b89fc)` — the same two versions as **integers**
+     `major*100+minor` (e.g. `823`=`08.23`, `824`=`08.24`, `1824`=`18.24`). `_DAT_a01b7818` =
+     incoming version int (parsed from the staged image in `FUN_202e93bc(1)`); `_DAT_a01b89fc`
+     = current version int (reported over ISC and stored by `FUN_202ea4a8`, which also formats
+     it to the `VersionUp(ITRON/LINUX)` service-menu strings).
+   - **Decision gate (verified in ARM asm at `0x202e96dc`):**
+     `if ((uint8)(cVar7 + cVar5 - 1) > 1) return false;`
+     i.e. **proceed only when `cVar7 + cVar5 ∈ {1,2}` ⇒ incoming must be STRICTLY NEWER.**
+     `newer+newer = 2` → proceed; `same+same = 0 → 0xFF` → reject; `older+older = -2 → 0xFD`
+     → reject. So **same-version re-flash and any downgrade are both rejected**; only a
+     strictly higher version is accepted.
+
+**Outcomes** (in caller `FUN_202e98a4`): `FUN_202e93bc(2) == 1` (pass) ⇒ advance to the flash
+phase (`DAT_a01b77ee = 3`, write `0x1f00000` bytes), then CRC-verify via `FUN_202e93bc(3)`;
+`FUN_202e93bc(2) == 0` (model/version reject) ⇒ `local_11 = 1` ⇒ **update aborted**, an error
+message (type `5`, code `1`) is sent and the state machine returns to idle (state 4). The
+header-sanity and CRC phases likewise abort with `local_11 = 2` on failure.
+
+**Correction to A1 (b):** the Linux `funcmng`/`rom_update` path does no integrity check, but
+the **uITRON BS app DOES** — model-code match, version monotonicity, header-field sanity, and
+a per-block **CRC-16** (`FUN_20238bf8`, poly table `@0x200976d8`-ish) over the incoming image
+in `FUN_202e93bc(3)`, all *before* it commits the flash. There is still no cryptographic
+signature; the check is CRC + version/model policy only, and it is bypassed in mode `>= 3`.
+
+Evidence: Ghidra decompile + ARM disassembly of `FUN_202e93bc`, `FUN_202e98a4`, `FUN_202ea4a8`,
+`FUN_202ead58` (ISC update task), `FUN_20299fd0` (signed byte-compare), `FUN_202e93a4`/
+`FUN_202e2cc8` (mode gate); `.avh` header layout cross-checked (`CVJ2392-K`@`0x1F01910`,
+`GERDAVER:08.24`@`0x1F01920`, digits `@0x1F01929`) against the running-image VAs the code uses.
+
 ## Open threads
 
 1. Disassemble the on-device updater (now possible with base 0x200FE600) to confirm exactly
    how it compares versions and that it does no extra flash-time validation.
    **— Linux side RESOLVED, see "Updater internals (A1)" above (version compare is NOT Linux;
-   flash path does no validation). Remaining: the exact uITRON version-comparator branch and
-   the bootloader-stage VUP flasher.**
+   flash path does no validation). uITRON version-comparator branch now RESOLVED too — see
+   "(c) EXACT uITRON version-compare branch" (`FUN_202e93bc(2)` @ `0x202e93bc`, strict
+   upgrade-only + model match + CRC). Remaining: the bootloader-stage VUP flasher.**
 2. Map the uITRON HMI: display-layer compositor (`GD_LYR`, `dsp_layer_*`), the menu asset
    format, and the task structure. **— RESOLVED, see "uITRON HMI map (A2)" below.**
 3. Map the ISC inter-core protocol (`isc_send`/`isc_receive` message formats).
