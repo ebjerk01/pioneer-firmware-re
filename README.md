@@ -49,7 +49,8 @@ models/           per-model findings
   image can brick a unit — read the warning in the file.**
 
 - [`tools/patch_ui_speed.py`](tools/patch_ui_speed.py) — speed up the SPH-DA230DAB native UI
-  source/video transitions (patches the 200 ms step timers found via Ghidra; see MODS.md).
+  source/video transitions (patches the 200 ms step timers found via Ghidra; see
+  [`models/sph-da230dab/MODS.md`](models/sph-da230dab/MODS.md)).
 
 ## Quick start
 
@@ -62,3 +63,10 @@ python3 tools/unpack_avh.py ./fw/CVJ2392-K.avh -o ./out
 unsquashfs -d ./out/rootfs ./out/rootfs.sqsh
 dtc -I dtb -O dts ./out/device-tree.dtb
 ```
+
+## License
+
+The analysis, documentation and tooling in this repository are released under the
+[MIT License](LICENSE). The license covers only the original work here. It does NOT
+cover any Pioneer/Panasonic firmware, which is not included in this repository and
+remains the property of its respective owners.

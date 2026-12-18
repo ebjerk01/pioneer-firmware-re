@@ -1,0 +1,10 @@
+title: Pioneer head-unit firmware reverse engineering
+description: >-
+  Reverse-engineering notes and tooling for Pioneer car head-unit firmware
+  (Panasonic Gerda / dual Cortex-A9 AMP platform, SPH-DA230DAB, AVIC and more):
+  .avh update images, boot and update flow, uITRON HMI, wireless CarPlay /
+  Android Auto. Analysis only; no proprietary firmware.
+theme: jekyll-theme-cayman
+# GitHub Pages default plugins (jekyll-seo-tag, jekyll-optional-front-matter,
+# jekyll-relative-links) add SEO meta tags, render the .md docs without front
+# matter, and rewrite the doc-to-doc .md links.
